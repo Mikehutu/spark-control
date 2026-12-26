@@ -221,16 +221,65 @@ class ServerControl:
         return self._node_map.get(node_key, node_key)
 
     async def detect_active(self) -> Result[str | None, ControlError]:
-        """Which recipe currently holds the canonical port (by containers)?"""
-        head = self._registry.all()[0].head() if self._registry.all() else None
-        if head is None:
+        """Which recipe currently holds the canonical port (by containers)?
+
+        Batches all name-anchored container checks per unique head host into a
+        single ``docker ps`` SSH call (using repeated ``--filter 'name=^...$'``
+        flags, which Docker ORs while preserving exact-name anchoring).
+        """
+        recipes = self._registry.all()
+        if not recipes:
             return Ok(None)
-        for recipe in self._registry.all():
+        primary_head = recipes[0].head()
+
+        # Group unique container names per head node for a single batched docker ps.
+        head_containers: dict[str, list[str]] = {}
+        for recipe in recipes:
+            if recipe.containers:
+                bucket = head_containers.setdefault(recipe.head(), [])
+                for name in recipe.containers:
+                    if name not in bucket:
+                        bucket.append(name)
+
+        running_by_head: dict[str, set[str]] = {}
+        if head_containers:
+            head_items = list(head_containers.items())
+
+            async def _batch_query(head_key: str, names: list[str]) -> tuple[str, set[str]]:
+                host = self._host(head_key)
+                filters = " ".join(f"--filter 'name=^{name}$'" for name in names)
+                cmd = f"docker ps {filters} --format '{{{{.Names}}}}'"
+                res = await self._ssh.run(host, cmd, timeout=15.0)
+                if res.exit_code != 0:
+                    raise ConnectionError(f"docker ps failed on {host}: {res.stderr}")
+                found = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+                return head_key, found
+
+            try:
+                batch_results = await asyncio.gather(
+                    *(_batch_query(hk, names) for hk, names in head_items)
+                )
+            except ConnectionError:
+                return Err(
+                    ControlError(
+                        ControlErrorKind.UNREACHABLE, f"head node {primary_head} unreachable"
+                    )
+                )
+            running_by_head = dict(batch_results)
+
+        for recipe in recipes:
+            if recipe.containers:
+                found = running_by_head.get(recipe.head(), set())
+                if any(name in found for name in recipe.containers):
+                    return Ok(recipe.recipe_id)
+                continue
             try:
                 state = await self._container_state(recipe)
             except ConnectionError:
                 return Err(
-                    ControlError(ControlErrorKind.UNREACHABLE, f"head node {head} unreachable")
+                    ControlError(
+                        ControlErrorKind.UNREACHABLE, f"head node {primary_head} unreachable"
+                    )
                 )
             if state == "running":
                 return Ok(recipe.recipe_id)
@@ -454,18 +503,23 @@ class ServerControl:
         return self._registry
 
     async def server_status(self) -> ServerStatus:
-        """FR-3 combined status (probe both nodes + health + model)."""
-        nodes: list[NodeStatus] = []
+        """FR-3 combined status (probe all nodes + active recipe concurrently)."""
+        unique_nodes: list[tuple[str, str]] = []
         seen: set[str] = set()
         for recipe in self._registry.all():
             for node_key in recipe.nodes:
                 if node_key in seen:
                     continue
                 seen.add(node_key)
-                host = self._node_map.get(node_key, node_key)
-                nodes.append(await self._probe_node(node_key, host))
+                unique_nodes.append((node_key, self._node_map.get(node_key, node_key)))
 
-        active = await self.detect_active()
+        active, nodes_list = await asyncio.gather(
+            self.detect_active(),
+            asyncio.gather(
+                *(self._probe_node(node_key, host) for node_key, host in unique_nodes)
+            ),
+        )
+        nodes: list[NodeStatus] = list(nodes_list)
         active_id = active.value if isinstance(active, Ok) else None
 
         healthy = False

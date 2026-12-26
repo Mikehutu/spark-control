@@ -562,3 +562,58 @@ async def test_concurrent_double_start_submits_only_one_job() -> None:
     assert len(oks) == 1
     assert len(errs) == 1
     assert errs[0].error.kind == ControlErrorKind.OP_IN_PROGRESS
+
+
+# --- batched detection & parallel status probing -----------------------------
+
+
+async def test_detect_active_batches_named_containers_into_single_ssh_call() -> None:
+    """Four recipes sharing one head node must query docker ps ONCE, not 4x serially."""
+    ssh = FakeSsh(name_states={"deepseek-v4-flash-vllm-dspark-1": "running"})
+    ctl = make_control(ssh)
+    res = await ctl.detect_active()
+    assert is_ok(res)
+    assert res.value == "deepseek-v4-flash-dspark"
+    docker_cmds = [cmd for _, cmd in ssh.calls if "docker ps" in cmd]
+    assert len(docker_cmds) == 1
+    assert "name=^glm53-exl3-head$" in docker_cmds[0]
+    assert "name=^vllm-fn-tp1$" in docker_cmds[0]
+    assert "name=^deepseek-v4-flash-vllm-dspark-1$" in docker_cmds[0]
+
+
+async def test_server_status_probes_nodes_and_active_concurrently() -> None:
+    """server_status runs node probes + detect_active in parallel (1 RTT, not N+M serial)."""
+    from sparkcontrol.lifecycle import CommandResult
+
+    class DelayedSsh:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def run(self, host: str, command: str, timeout: float = 60.0) -> CommandResult:
+            self.calls.append((host, command))
+            await asyncio.sleep(0.08)
+            if "nvidia-smi" in command:
+                return CommandResult(exit_code=0, stdout="1024\n100.0 0.0\n")
+            return CommandResult(exit_code=0, stdout="")
+
+    ssh = DelayedSsh()
+    ctl = make_control(ssh)  # type: ignore[arg-type]
+    t0 = time.monotonic()
+    st = await ctl.server_status()
+    elapsed = time.monotonic() - t0
+    assert st.state == "stopped"
+    assert len(ssh.calls) == 3  # 2 node probes + 1 batched docker ps
+    assert elapsed < 0.20, f"expected concurrent ~0.08s, got {elapsed:.3f}s"
+
+
+def test_ssh_adapter_builds_controlmaster_flags_and_fallback(tmp_path) -> None:
+    from sparkcontrol.ssh_adapter import SubprocessSshClient
+
+    client = SubprocessSshClient(multiplex=True, control_persist="45", control_dir=tmp_path)
+    mux_argv = client._build_argv("gx10-a", "true", use_mux=True)
+    assert "ControlMaster=auto" in mux_argv
+    assert "ControlPersist=45" in mux_argv
+    assert any(tok.startswith(f"ControlPath={tmp_path}/cm-") for tok in mux_argv)
+    plain_argv = client._build_argv("gx10-a", "true", use_mux=False)
+    assert "ControlMaster=no" in plain_argv
+    assert "ControlPath=none" in plain_argv
